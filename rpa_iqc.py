@@ -170,13 +170,9 @@ def send_key(text: str, _retries: int = 3) -> int:
 
 def query_cursor() -> tuple[int, int]:
     """Return (row, col) 1-based of current host cursor via func 7 (works on this DLL)."""
-    if _call_fn is None:
-        init_ehllapi()
-    buf = create_string_buffer(8)
-    f, ln, rc = c_int(QUERY_CURSOR), c_int(0), c_int(0)
-    _call_fn(byref(f), buf, byref(ln), byref(rc))
+    _, pos, _ = _c(QUERY_CURSOR, b"", 0)
     _, cols = _screen_dims
-    p = ln.value or 1
+    p = pos or 1
     return (p - 1) // cols + 1, (p - 1) % cols + 1
 
 
