@@ -670,7 +670,10 @@ def process_record(record: dict):
 def poll():
     pending = fetch_pending()
     if not pending:
-        log.debug("no pending records")
+        with _db() as conn:
+            n_task   = conn.execute("SELECT COUNT(*) FROM task WHERE iqcStatus='IQC_WAITING'").fetchone()[0]
+            n_result = conn.execute("SELECT COUNT(*) FROM iqc_result WHERE status='PENDING'").fetchone()[0]
+        log.debug("no pending records — IQC_WAITING tasks=%d  PENDING iqc_result=%d", n_task, n_result)
         return
     log.info("%d pending", len(pending))
     for record in pending:
