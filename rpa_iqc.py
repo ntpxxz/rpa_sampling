@@ -360,7 +360,7 @@ def fetch_pending():
             "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark, "
             "       r.judgment "
             "FROM task t "
-            "JOIN iqc_result r ON r.task_id = t.id AND r.status = 'PENDING' "
+            "JOIN iqc_result r ON r.task_id = CAST(t.id AS NVARCHAR(50)) AND r.status = 'PENDING' "
             "WHERE t.iqcStatus = 'IQC_WAITING' "
             "ORDER BY t.createdAt"
         ).fetchall()
