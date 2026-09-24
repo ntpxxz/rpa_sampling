@@ -360,7 +360,7 @@ def fetch_pending():
             "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark, "
             "       r.judgment "
             "FROM task t "
-            "JOIN iqc_result r ON r.task_id = CAST(t.id AS NVARCHAR(50)) AND r.status = 'PENDING' "
+            "JOIN iqc_result r ON r.invoiceNo = t.invoice AND r.status = 'PENDING' "
             "WHERE t.iqcStatus = 'IQC_WAITING' "
             "ORDER BY t.createdAt"
         ).fetchall()
@@ -400,30 +400,19 @@ def mark_processing(row_id: str):
         conn.commit()
 
 
-def complete_iqc_result(task_id: str, error: str = None):
-    """Mark the pre-filled iqc_result row as completed; propagate judgment → Task.status."""
+def complete_iqc_result(invoice_no: str, error: str = None, judgment: str = None):
+    """Mark iqc_result as completed and propagate judgment → Task.status. Matched by invoice."""
+    final_status = "FAILED" if error else (judgment if judgment in ("PASS", "REJECT") else "COMPLETE")
     with _db() as conn:
-        if error:
-            conn.execute(
-                "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=?, status='FAILED' "
-                "WHERE task_id=? AND status='PENDING'",
-                error, task_id
-            )
-            conn.execute(
-                "UPDATE task SET status='FAILED', updatedAt=GETUTCDATE() WHERE id=?",
-                task_id
-            )
-        else:
-            conn.execute(
-                "UPDATE iqc_result SET completedAt=GETUTCDATE(), status=COALESCE(judgment,'COMPLETE') "
-                "WHERE task_id=? AND status='PENDING'",
-                task_id
-            )
-            conn.execute(
-                "UPDATE task SET status=(SELECT judgment FROM iqc_result WHERE task_id=?), "
-                "updatedAt=GETUTCDATE() WHERE id=?",
-                task_id, task_id
-            )
+        conn.execute(
+            "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=?, status=? "
+            "WHERE invoiceNo=? AND status='PENDING'",
+            error, final_status, invoice_no
+        )
+        conn.execute(
+            "UPDATE task SET status=?, updatedAt=GETUTCDATE() WHERE invoice=?",
+            final_status, invoice_no
+        )
         conn.commit()
 
 
@@ -651,13 +640,13 @@ def process_record(record: dict):
     mark_processing(record["id"])
     try:
         input_to_as400(record)
-        complete_iqc_result(record["id"])
+        complete_iqc_result(record["INVOICE_NO"], judgment=record["JUDGMENT"])
         mark_done(record["id"], "IQC_COMPLETE", invoice_no=record["INVOICE_NO"])
         update_warehouse_inbound(record["INVOICE_NO"], record["ITEM_NO"])
         log.info("IQC_COMPLETE: %s / %s", record["INVOICE_NO"], record["ITEM_NO"])
     except Exception as e:
         log.error("ERROR: %s / %s — %s", record["INVOICE_NO"], record["ITEM_NO"], e)
-        complete_iqc_result(record["id"], error=str(e))
+        complete_iqc_result(record["INVOICE_NO"], error=str(e))
         mark_done(record["id"], "FAILED")
         ctypes.windll.user32.MessageBoxW(
             0,
