@@ -360,7 +360,7 @@ def fetch_pending():
             "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark, "
             "       r.judgment "
             "FROM task t "
-            "JOIN iqc_result r ON r.task_id = t.id AND r.completedAt IS NULL "
+            "JOIN iqc_result r ON r.task_id = t.id AND r.status = 'PENDING' "
             "WHERE t.iqcStatus = 'IQC_WAITING' "
             "ORDER BY t.createdAt"
         ).fetchall()
@@ -406,7 +406,7 @@ def complete_iqc_result(task_id: str, error: str = None):
         if error:
             conn.execute(
                 "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=?, status='FAILED' "
-                "WHERE task_id=? AND completedAt IS NULL",
+                "WHERE task_id=? AND status='PENDING'",
                 error, task_id
             )
             conn.execute(
@@ -416,7 +416,7 @@ def complete_iqc_result(task_id: str, error: str = None):
         else:
             conn.execute(
                 "UPDATE iqc_result SET completedAt=GETUTCDATE(), status=COALESCE(judgment,'COMPLETE') "
-                "WHERE task_id=? AND completedAt IS NULL",
+                "WHERE task_id=? AND status='PENDING'",
                 task_id
             )
             conn.execute(
