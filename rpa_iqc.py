@@ -292,7 +292,7 @@ def ensure_table():
             IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='iqc_result' AND xtype='U')
             CREATE TABLE iqc_result (
                 id                  INT IDENTITY PRIMARY KEY,
-                task_id             INT           NOT NULL,
+                task_id             NVARCHAR(50)  NOT NULL,
                 invoiceNo           NVARCHAR(50)  NOT NULL,
                 partNo              NVARCHAR(50)  NULL,
                 partName            NVARCHAR(100) NULL,
@@ -317,9 +317,27 @@ def ensure_table():
                 osaNо               NVARCHAR(50)  NULL,
                 remark              NVARCHAR(MAX) NULL,
                 error               NVARCHAR(MAX) NULL,
+                status              NVARCHAR(20)  NOT NULL DEFAULT 'PENDING',
+                judgment            NVARCHAR(10)  NULL,
                 completedAt         DATETIME2     NULL
             )
         """)
+        # Migrate existing table — add columns if absent
+        for col, defn in [
+            ("status",   "NVARCHAR(20) NOT NULL DEFAULT 'PENDING'"),
+            ("judgment", "NVARCHAR(10) NULL"),
+        ]:
+            conn.execute(
+                f"IF NOT EXISTS (SELECT 1 FROM sys.columns "
+                f"WHERE object_id=OBJECT_ID('iqc_result') AND name='{col}') "
+                f"ALTER TABLE iqc_result ADD {col} {defn}"
+            )
+        # Task.status — written by RPA after completion (PASS/REJECT/FAILED)
+        conn.execute(
+            "IF NOT EXISTS (SELECT 1 FROM sys.columns "
+            "WHERE object_id=OBJECT_ID('task') AND name='status') "
+            "ALTER TABLE task ADD status NVARCHAR(10) NULL"
+        )
         conn.commit()
     log.info("DB tables ready (IQC_DB)")
 
@@ -339,7 +357,8 @@ def fetch_pending():
             "SELECT t.id, t.invoice, t.part, t.item_spec, t.item_draw, t.rev, t.lotNo, "
             "       r.lotIqc, r.visualQty, r.visualGoodQty, r.visualNgQty, r.visualResult, "
             "       r.dimQty, r.dimGoodQty, r.dimNgQty, r.dimResult, "
-            "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark "
+            "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark, "
+            "       r.judgment "
             "FROM task t "
             "JOIN iqc_result r ON r.task_id = t.id AND r.completedAt IS NULL "
             "WHERE t.iqcStatus = 'IQC_WAITING' "
@@ -368,10 +387,11 @@ def fetch_pending():
         "AQL_LEVEL":          r[19] or "",
         "OSA_NO":             r[20] or "",
         "REMARK":             r[21] or "",
+        "JUDGMENT":           r[22] or "",
     } for r in rows]
 
 
-def mark_processing(row_id: int):
+def mark_processing(row_id: str):
     with _db() as conn:
         conn.execute(
             "UPDATE task SET iqcStatus='IQC_PROCESSING', updatedAt=GETUTCDATE() WHERE id=?",
@@ -380,18 +400,34 @@ def mark_processing(row_id: int):
         conn.commit()
 
 
-def complete_iqc_result(task_id: int, error: str = None):
-    """Mark the pre-filled iqc_result row as completed by RPA."""
+def complete_iqc_result(task_id: str, error: str = None):
+    """Mark the pre-filled iqc_result row as completed; propagate judgment → Task.status."""
     with _db() as conn:
-        conn.execute(
-            "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=? "
-            "WHERE task_id=? AND completedAt IS NULL",
-            error, task_id
-        )
+        if error:
+            conn.execute(
+                "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=?, status='FAILED' "
+                "WHERE task_id=? AND completedAt IS NULL",
+                error, task_id
+            )
+            conn.execute(
+                "UPDATE task SET status='FAILED', updatedAt=GETUTCDATE() WHERE id=?",
+                task_id
+            )
+        else:
+            conn.execute(
+                "UPDATE iqc_result SET completedAt=GETUTCDATE(), status=COALESCE(judgment,'COMPLETE') "
+                "WHERE task_id=? AND completedAt IS NULL",
+                task_id
+            )
+            conn.execute(
+                "UPDATE task SET status=(SELECT judgment FROM iqc_result WHERE task_id=?), "
+                "updatedAt=GETUTCDATE() WHERE id=?",
+                task_id, task_id
+            )
         conn.commit()
 
 
-def mark_done(row_id: int, status: str, invoice_no: str = None):
+def mark_done(row_id: str, status: str, invoice_no: str = None):
     with _db() as conn:
         conn.execute(
             "UPDATE task SET iqcStatus=?, updatedAt=GETUTCDATE() WHERE id=?",
