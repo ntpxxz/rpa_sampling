@@ -11,7 +11,7 @@ Flow per record:
   3. DEQ05171  — verify, Enter
   4. DEQ05172  — type VISUAL_RESULT, DIM_RESULT → Enter (CHECK)
 """
-import os, sys, struct, ctypes, time, logging, json, pyodbc, urllib.request
+import os, sys, struct, ctypes, time, logging, json, pyodbc, urllib.request, base64
 from ctypes import c_int, byref, create_string_buffer
 from dotenv import load_dotenv
 
@@ -56,11 +56,26 @@ INV_FIELD_COL = int(os.getenv("INV_FIELD_COL", "30"))
 # List screen — OPT input column; ponytail: verify with read_screen() dump
 LIST_OPT_COL  = int(os.getenv("LIST_OPT_COL",  "1"))
 
-# DEQ05172 — ponytail: cursor shows "11/012" on entry, likely VISUAL RESULT field
-VISUAL_ROW    = int(os.getenv("VISUAL_ROW",    "11"))
-VISUAL_COL    = int(os.getenv("VISUAL_COL",    "24"))
-DIM_RESULT_ROW = int(os.getenv("DIM_RESULT_ROW", "13"))
-DIM_RESULT_COL = int(os.getenv("DIM_RESULT_COL", "24"))
+# DEQ05172 field positions — cursor lands at (11,12)=IQC NO on entry
+# ponytail: calibrate _COL values via field_stops() log on first run
+LOT_IQC_ROW,    LOT_IQC_COL    = int(os.getenv("LOT_IQC_ROW",   "11")), int(os.getenv("LOT_IQC_COL",   "12"))
+MODEL_ROW,      MODEL_COL      = int(os.getenv("MODEL_ROW",     "12")), int(os.getenv("MODEL_COL",     "9"))
+CUST_REV_ROW,   CUST_REV_COL   = int(os.getenv("CUST_REV_ROW",  "12")), int(os.getenv("CUST_REV_COL",  "32"))
+VIS_QTY_ROW,    VIS_QTY_COL    = int(os.getenv("VIS_QTY_ROW",   "13")), int(os.getenv("VIS_QTY_COL",   "15"))
+VIS_GOOD_ROW,   VIS_GOOD_COL   = int(os.getenv("VIS_GOOD_ROW",  "13")), int(os.getenv("VIS_GOOD_COL",  "39"))
+VIS_NG_ROW,     VIS_NG_COL     = int(os.getenv("VIS_NG_ROW",    "13")), int(os.getenv("VIS_NG_COL",    "58"))
+VISUAL_ROW,     VISUAL_COL     = int(os.getenv("VISUAL_ROW",    "14")), int(os.getenv("VISUAL_COL",    "31"))
+DIM_QTY_ROW,    DIM_QTY_COL    = int(os.getenv("DIM_QTY_ROW",   "15")), int(os.getenv("DIM_QTY_COL",   "15"))
+DIM_GOOD_ROW,   DIM_GOOD_COL   = int(os.getenv("DIM_GOOD_ROW",  "15")), int(os.getenv("DIM_GOOD_COL",  "39"))
+DIM_NG_ROW,     DIM_NG_COL     = int(os.getenv("DIM_NG_ROW",    "15")), int(os.getenv("DIM_NG_COL",    "58"))
+DIM_RESULT_ROW, DIM_RESULT_COL = int(os.getenv("DIM_RESULT_ROW","16")), int(os.getenv("DIM_RESULT_COL","31"))
+SKIP_LOT_ROW,   SKIP_LOT_COL   = int(os.getenv("SKIP_LOT_ROW",  "17")), int(os.getenv("SKIP_LOT_COL",  "45"))
+INSP_TIME_ROW,  INSP_TIME_COL  = int(os.getenv("INSP_TIME_ROW", "18")), int(os.getenv("INSP_TIME_COL", "23"))
+INSP_OPR_ROW,   INSP_OPR_COL   = int(os.getenv("INSP_OPR_ROW",  "18")), int(os.getenv("INSP_OPR_COL",  "44"))
+AQL_ROW,        AQL_COL        = int(os.getenv("AQL_ROW",       "18")), int(os.getenv("AQL_COL",       "68"))
+OSA_NO_ROW,     OSA_NO_COL     = int(os.getenv("OSA_NO_ROW",    "19")), int(os.getenv("OSA_NO_COL",    "17"))
+OSA_QTY_ROW,    OSA_QTY_COL    = int(os.getenv("OSA_QTY_ROW",   "19")), int(os.getenv("OSA_QTY_COL",   "47"))
+REMARK_ROW,     REMARK_COL     = int(os.getenv("REMARK_ROW",    "20")), int(os.getenv("REMARK_COL",    "8"))
 
 # ── EHLLAPI constants ────────────────────────────────────────────────────────
 CONNECT_PS, DISCONNECT_PS, SEND_KEY = 1, 2, 3
@@ -307,21 +322,25 @@ def ensure_table():
                 dimResult           NVARCHAR(1)   NULL,
                 samplingType        NVARCHAR(20)  NULL,
                 skipLotNo           NVARCHAR(50)  NULL,
-                inspectionTime      DATETIME2     NULL,
+                inspectionTime      NVARCHAR(20)  NULL,
                 inspectionOperator  NVARCHAR(100) NULL,
                 aql                 NVARCHAR(20)  NULL,
-                osaNо               NVARCHAR(50)  NULL,
+                osaNo               NVARCHAR(50)  NULL,
+                osaQty              INT           NULL,
                 remark              NVARCHAR(MAX) NULL,
                 error               NVARCHAR(MAX) NULL,
-                status              NVARCHAR(20)  NOT NULL DEFAULT 'PENDING',
+                status              NVARCHAR(20)  NOT NULL DEFAULT 'WAITING_RPA',
                 judgment            NVARCHAR(10)  NULL,
                 completedAt         DATETIME2     NULL
             )
         """)
         # Migrate existing table — add columns if absent
         for col, defn in [
-            ("status",   "NVARCHAR(20) NOT NULL DEFAULT 'PENDING'"),
-            ("judgment", "NVARCHAR(10) NULL"),
+            ("status",         "NVARCHAR(20) NOT NULL DEFAULT 'WAITING_RPA'"),
+            ("judgment",       "NVARCHAR(10) NULL"),
+            ("osaQty",         "INT NULL"),
+            ("osaNo",          "NVARCHAR(50) NULL"),
+            ("inspectionTime", "NVARCHAR(20) NULL"),
         ]:
             conn.execute(
                 f"IF NOT EXISTS (SELECT 1 FROM sys.columns "
@@ -353,11 +372,10 @@ def fetch_pending():
             "SELECT t.id, t.invoice, t.part, t.item_spec, t.item_draw, t.rev, t.lotNo, "
             "       r.lotIqc, r.visualQty, r.visualGoodQty, r.visualNgQty, r.visualResult, "
             "       r.dimQty, r.dimGoodQty, r.dimNgQty, r.dimResult, "
-            "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNо, r.remark, "
+            "       r.skipLotNo, r.inspectionTime, r.inspectionOperator, r.aql, r.osaNo, r.osaQty, r.remark, "
             "       r.judgment "
             "FROM task t "
-            "JOIN iqc_result r ON r.invoiceNo = t.invoice AND r.partNo = t.part AND r.status = 'PENDING' "
-            "WHERE t.iqcStatus = 'IQC_WAITING' "
+            "JOIN iqc_result r ON r.invoiceNo = t.invoice AND r.partNo = t.part AND r.status = 'WAITING_RPA' "
             "ORDER BY t.createdAt"
         ).fetchall()
     return [{
@@ -382,8 +400,9 @@ def fetch_pending():
         "INSPECTION_OPERATOR":r[18] or "",
         "AQL_LEVEL":          r[19] or "",
         "OSA_NO":             r[20] or "",
-        "REMARK":             r[21] or "",
-        "JUDGMENT":           r[22] or "",
+        "OSA_QTY":            r[21],
+        "REMARK":             r[22] or "",
+        "JUDGMENT":           r[23] or "",
     } for r in rows]
 
 
@@ -402,7 +421,7 @@ def complete_iqc_result(invoice_no: str, item_no: str, error: str = None, judgme
     with _db() as conn:
         conn.execute(
             "UPDATE iqc_result SET completedAt=GETUTCDATE(), error=?, status=? "
-            "WHERE invoiceNo=? AND partNo=? AND status='PENDING'",
+            "WHERE invoiceNo=? AND partNo=? AND status='WAITING_RPA'",
             error, final_status, invoice_no, item_no
         )
         conn.execute(
@@ -443,6 +462,21 @@ def get_queue_status(row_id: int) -> str:
     return row[0] if row else "FAILED"
 
 
+def capture_screen_image() -> str:
+    """Grab a screenshot and return as base64 PNG string. Returns '' if PIL unavailable."""
+    try:
+        from PIL import ImageGrab
+        from io import BytesIO
+        img = ImageGrab.grab()
+        img.thumbnail((1280, 800))
+        buf = BytesIO()
+        img.save(buf, format='PNG', optimize=True)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception as e:
+        log.debug("screenshot skipped: %s", e)
+        return ''
+
+
 def send_confirm_request(record: dict, screen_text: str):
     """POST record + screen text to the IQC web site for operator confirmation modal."""
     if not CONFIRM_HOST:
@@ -450,12 +484,13 @@ def send_confirm_request(record: dict, screen_text: str):
         return
     url = f"http://{CONFIRM_HOST}/api/iqc/confirm-request"
     body = json.dumps({
-        "id":            record["id"],
-        "invoice_no":    record["INVOICE_NO"],
-        "item_no":       record["ITEM_NO"],
-        "visual_result": record["VISUAL_RESULT"],
-        "dim_result":    record["DIM_RESULT"],
-        "screen_text":   screen_text,
+        "id":             record["id"],
+        "invoice_no":     record["INVOICE_NO"],
+        "item_no":        record["ITEM_NO"],
+        "visual_result":  record["VISUAL_RESULT"],
+        "dim_result":     record["DIM_RESULT"],
+        "screen_text":    screen_text,
+        "screen_capture": capture_screen_image(),
     }).encode()
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     try:
@@ -581,13 +616,47 @@ def screen_deq05171_verify(record: dict):
 
 
 def screen_deq05172_enter_result(record: dict):
-    """DEQ05172 — type VISUAL_RESULT and DIM_RESULT.
+    """DEQ05172 — fill all inspection result fields from iqc_result payload.
     CONFIRM_MODE: send modal to web site, poll DB for operator decision, then Enter.
     """
     wait_screen("VISUAL RESULT", label="DEQ05172")
-    log.info("[DEQ05172] visual=%s dim=%s", record["VISUAL_RESULT"], record["DIM_RESULT"])
-    type_at(VISUAL_ROW,     VISUAL_COL,     record["VISUAL_RESULT"])
-    type_at(DIM_RESULT_ROW, DIM_RESULT_COL, record["DIM_RESULT"])
+    log.info("[DEQ05172] invoice=%s item=%s visual=%s dim=%s",
+             record["INVOICE_NO"], record["ITEM_NO"], record["VISUAL_RESULT"], record["DIM_RESULT"])
+
+    if record["LOT_IQC"]:
+        type_at(LOT_IQC_ROW,   LOT_IQC_COL,   record["LOT_IQC"])
+    if record["ITEM_DRAW"]:
+        type_at(MODEL_ROW,     MODEL_COL,      record["ITEM_DRAW"])
+    if record["REV"]:
+        type_at(CUST_REV_ROW,  CUST_REV_COL,  record["REV"])
+    if record["VISUAL_QTY"] is not None:
+        type_at(VIS_QTY_ROW,   VIS_QTY_COL,   record["VISUAL_QTY"])
+    if record["VISUAL_GOOD_QTY"] is not None:
+        type_at(VIS_GOOD_ROW,  VIS_GOOD_COL,  record["VISUAL_GOOD_QTY"])
+    if record["VISUAL_NG_QTY"] is not None:
+        type_at(VIS_NG_ROW,    VIS_NG_COL,    record["VISUAL_NG_QTY"])
+    type_at(VISUAL_ROW,        VISUAL_COL,    record["VISUAL_RESULT"])
+    if record["DIM_QTY"] is not None:
+        type_at(DIM_QTY_ROW,   DIM_QTY_COL,   record["DIM_QTY"])
+    if record["DIM_GOOD_QTY"] is not None:
+        type_at(DIM_GOOD_ROW,  DIM_GOOD_COL,  record["DIM_GOOD_QTY"])
+    if record["DIM_NG_QTY"] is not None:
+        type_at(DIM_NG_ROW,    DIM_NG_COL,    record["DIM_NG_QTY"])
+    type_at(DIM_RESULT_ROW,    DIM_RESULT_COL, record["DIM_RESULT"])
+    if record["SKIP_LOT_NO"]:
+        type_at(SKIP_LOT_ROW,  SKIP_LOT_COL,  record["SKIP_LOT_NO"])
+    if record["INSPECTION_TIME"]:
+        type_at(INSP_TIME_ROW, INSP_TIME_COL, record["INSPECTION_TIME"])
+    if record["INSPECTION_OPERATOR"]:
+        type_at(INSP_OPR_ROW,  INSP_OPR_COL,  record["INSPECTION_OPERATOR"])
+    if record["AQL_LEVEL"]:
+        type_at(AQL_ROW,       AQL_COL,       record["AQL_LEVEL"])
+    if record["OSA_NO"]:
+        type_at(OSA_NO_ROW,    OSA_NO_COL,    record["OSA_NO"])
+    if record["OSA_QTY"] is not None:
+        type_at(OSA_QTY_ROW,   OSA_QTY_COL,   record["OSA_QTY"])
+    if record["REMARK"]:
+        type_at(REMARK_ROW,    REMARK_COL,    record["REMARK"])
 
     if not CONFIRM_MODE:
         press_enter(1.5)
@@ -657,8 +726,8 @@ def poll():
     if not pending:
         with _db() as conn:
             n_task   = conn.execute("SELECT COUNT(*) FROM task WHERE iqcStatus='IQC_WAITING'").fetchone()[0]
-            n_result = conn.execute("SELECT COUNT(*) FROM iqc_result WHERE status='PENDING'").fetchone()[0]
-        log.debug("no pending records — IQC_WAITING tasks=%d  PENDING iqc_result=%d", n_task, n_result)
+            n_result = conn.execute("SELECT COUNT(*) FROM iqc_result WHERE status='WAITING_RPA'").fetchone()[0]
+        log.debug("no pending records — IQC_WAITING tasks=%d  WAITING_RPA iqc_result=%d", n_task, n_result)
         return
     log.info("%d pending", len(pending))
     for record in pending:
