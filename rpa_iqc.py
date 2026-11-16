@@ -10,13 +10,33 @@ Flow per record:
   2. DEQ05162  — find row with ITEM_NO → type X → Enter  (SELECT TO ENTRY list)
   3. DEQ05171  — verify, Enter
   4. DEQ05172  — type VISUAL_RESULT, DIM_RESULT → Enter (CHECK)
+
+AS400 open/access layer mirrors ../AS400-newgen/rpa-receive:
+  - uses ehllapi.Session (connect_any over A–H)
+  - launch_terminal() opens PC5250 from PCOMM_EXE (.lnk or .exe) if session not ready
+  - main loop retries connect_session() each poll cycle; Windows popup on session loss
 """
-import os, sys, struct, ctypes, time, logging, json, pyodbc, urllib.request, base64
-from ctypes import c_int, byref, create_string_buffer
+import os, sys, struct, ctypes, time, logging, json, threading, subprocess, pyodbc, urllib.request, base64
 from dotenv import load_dotenv
 
+# Fail fast if Python is not 32-bit — ehlapi32.dll is 32-bit and will never load otherwise.
+# Pop a message box so run.bat shows a visible reason, then exit; retrying can't help.
+if 8 * struct.calcsize("P") != 32:
+    _msg = (f"IQC RPA ต้องรันด้วย Python 32-bit (ehlapi32.dll เป็น 32-bit)\n"
+            f"ตอนนี้เป็น {8 * struct.calcsize('P')}-bit — {sys.executable}\n\n"
+            "แก้: ใช้ run.bat (pin ไว้ที่ C:\\Python311-32\\python.exe) "
+            "หรือเรียก C:\\Python311-32\\python.exe rpa_iqc.py โดยตรง")
+    try:
+        ctypes.windll.user32.MessageBoxW(0, _msg, "IQC RPA — Wrong Python", 0x10)
+    except Exception:
+        pass
+    sys.stderr.write(_msg + "\n")
+    sys.exit(1)
+
+import ehllapi
+
 _base = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
-load_dotenv(os.path.join(_base, ".env"))
+load_dotenv(os.path.join(_base, ".env"), override=True)
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("rpa-iqc")
@@ -40,12 +60,19 @@ PBASMT_CHECK_PASS   = os.getenv("PBASMT_CHECK_PASS",   "")
 PBASMT_SECTION_CODE = os.getenv("PBASMT_SECTION_CODE", "")
 SKIP_LOGIN     = os.getenv("SKIP_LOGIN", "false").lower() == "true"
 
+# PC5250 terminal launch — same pattern as rpa-receive
+PCOMM_EXE        = os.getenv("PCOMM_EXE", r"C:\Program Files (x86)\IBM\Client Access\Emulator\pcsws.exe")
+PCOMM_WS         = os.getenv("PCOMM_WS", "")   # .ws profile path (เว้นว่าง = ไม่ส่ง arg)
+PCOMM_ARGS       = os.getenv("PCOMM_ARGS", "").split()
+PCOMM_START_WAIT = int(os.getenv("PCOMM_START_WAIT", "15"))
+WAIT_TIMEOUT     = float(os.getenv("WAIT_TIMEOUT", "15"))
+
 CONFIRM_MODE        = os.getenv("CONFIRM_MODE", "false").lower() == "true"
 CONFIRM_HOST        = os.getenv("CONFIRM_HOST", "")          # e.g. "192.168.1.10:3070"
 CONFIRM_TIMEOUT_SEC = int(os.getenv("CONFIRM_TIMEOUT_SEC", "120"))
 
 # ponytail: calibrate all _ROW/_COL constants against the real terminal by calling
-# read_screen() and counting chars before first production run. Positions are 1-based.
+# SS.read() and counting chars before first production run. Positions are 1-based.
 
 # DEQ05161 — observed from cursor "08/041" after typing "JPD2609-033" (11 chars):
 #   INVOICE NO field starts at row 8, col 30  (41 - 11 = 30)
@@ -53,11 +80,11 @@ CONFIRM_TIMEOUT_SEC = int(os.getenv("CONFIRM_TIMEOUT_SEC", "120"))
 INV_FIELD_ROW = int(os.getenv("INV_FIELD_ROW", "8"))
 INV_FIELD_COL = int(os.getenv("INV_FIELD_COL", "30"))
 
-# List screen — OPT input column; ponytail: verify with read_screen() dump
+# List screen — OPT input column; ponytail: verify with SS.read() dump
 LIST_OPT_COL  = int(os.getenv("LIST_OPT_COL",  "1"))
 
 # DEQ05172 field positions — cursor lands at (11,12)=IQC NO on entry
-# ponytail: calibrate _COL values via field_stops() log on first run
+# ponytail: calibrate _COL values via SS.field_stops() log on first run
 LOT_IQC_ROW,    LOT_IQC_COL    = int(os.getenv("LOT_IQC_ROW",   "11")), int(os.getenv("LOT_IQC_COL",   "12"))
 MODEL_ROW,      MODEL_COL      = int(os.getenv("MODEL_ROW",     "12")), int(os.getenv("MODEL_COL",     "9"))
 CUST_REV_ROW,   CUST_REV_COL   = int(os.getenv("CUST_REV_ROW",  "12")), int(os.getenv("CUST_REV_COL",  "32"))
@@ -77,186 +104,146 @@ OSA_NO_ROW,     OSA_NO_COL     = int(os.getenv("OSA_NO_ROW",    "19")), int(os.g
 OSA_QTY_ROW,    OSA_QTY_COL    = int(os.getenv("OSA_QTY_ROW",   "19")), int(os.getenv("OSA_QTY_COL",   "47"))
 REMARK_ROW,     REMARK_COL     = int(os.getenv("REMARK_ROW",    "20")), int(os.getenv("REMARK_COL",    "8"))
 
-# ── EHLLAPI constants ────────────────────────────────────────────────────────
-CONNECT_PS, DISCONNECT_PS, SEND_KEY = 1, 2, 3
-COPY_PS              = 5
-WAIT_PS              = 4
-QUERY_CURSOR         = 7   # returns 1-based PS position in the length param
-QUERY_SESSION_STATUS = 22
-# ponytail: SET_CURSOR (func 40) returns rc=7 on this ehlapi32.dll — never use it.
-# Navigation via Home+Tab (field_stops/goto_field) is the only working approach.
-
-ENTER_KEY = "@E"   # AID key mnemonics for SEND_KEY
+# ── AID key mnemonics (for SS.send) ──────────────────────────────────────────
+ENTER_KEY = "@E"
 F1_KEY    = "@1"   # CMD1 — BACK / END
 F3_KEY    = "@3"
 F7_KEY    = "@7"   # CMD.7 — REFER IQC NO.
-HOME_KEY  = "@0"   # move cursor to first input field
-ERASE_EOF = "@F"   # erase from cursor to end of field
-RESET_KEY = "@R"   # reset / clear input-inhibit
+HOME_KEY  = "@0"
+ERASE_EOF = "@F"
+RESET_KEY = "@R"
 
-# ── EHLLAPI session ──────────────────────────────────────────────────────────
-_call_fn      = None
-_session_id   = None
-_screen_dims  = (24, 80)   # default; queried on connect
-_stops_cache: list | None = None   # field_stops() cache; cleared on every Enter
-
-
-def _load_hllapi():
-    if 8 * struct.calcsize("P") != 32:
-        sys.exit("ERROR: needs Python 32-bit — ehlapi32.dll is 32-bit. "
-                 "Run: <python32>\\python.exe rpa_iqc.py")
-    if hasattr(os, "add_dll_directory") and os.path.isdir(DLL_DIR):
-        os.add_dll_directory(DLL_DIR)
-    for name in ("ehlapi32", "pcshll32"):
-        for path in (os.path.join(DLL_DIR, name), name):
-            try:
-                dll = ctypes.WinDLL(path)
-                if hasattr(dll, "hllapi"):
-                    log.info("EHLLAPI loaded: %s", path)
-                    return dll.hllapi
-            except OSError:
-                pass
-    sys.exit("ERROR: cannot load ehlapi32/pcshll32 — is IBM PCOMM installed?")
+# ── EHLLAPI session (global — mirrors rpa-receive) ───────────────────────────
+SS: ehllapi.Session | None = None
+_last_sid: str | None = None
+_session_lost = False
+_SESSION_ALERT_TITLE = "IQC RPA — Session Lost"
 
 
-def _make_call(hllapi_fn):
-    def _call(func, data=b"", length=None):
-        if length is None:
-            length = len(data)
-        buf = create_string_buffer(data if data else b"\x00", max(length, 1))
-        f, ln, rc = c_int(func), c_int(length), c_int(0)
-        hllapi_fn(byref(f), buf, byref(ln), byref(rc))
-        return buf.raw[:ln.value], ln.value, rc.value
-    return _call
+def _session_alert_worker(msg: str):
+    ctypes.windll.user32.MessageBoxW(0, msg, _SESSION_ALERT_TITLE, 0x40010)  # MB_OK|MB_ICONERROR|MB_TOPMOST
 
 
-def init_ehllapi():
-    global _call_fn, _session_id, _screen_dims
-    if _call_fn is None:
-        _call_fn = _make_call(_load_hllapi())
-    for s in ([EHLLAPI_SESSION] + [c for c in "ABCDEFGH" if c != EHLLAPI_SESSION]):
-        _, _, rc = _call_fn(CONNECT_PS, s.encode(), 1)
-        if rc == 0:
-            _session_id = s
-            data = s.encode() + b" " * 19
-            raw, _, rc2 = _call_fn(QUERY_SESSION_STATUS, data, len(data))
-            if rc2 == 0 and len(raw) >= 15:
-                rows = struct.unpack_from("<H", raw, 11)[0]
-                cols = struct.unpack_from("<H", raw, 13)[0]
-                if 20 <= rows <= 27 and 80 <= cols <= 132:
-                    _screen_dims = (rows, cols)
-            log.info("EHLLAPI session=%s dims=%s", s, _screen_dims)
+def _notify_session_lost(reason: str = ""):
+    global _session_lost
+    if _session_lost:
+        return
+    _session_lost = True
+    msg = (f"AS400 session disconnected หรือยังไม่ได้เปิด\n{reason}\n\n"
+           "โปรแกรมกำลังรอ reconnect อัตโนมัติ...")
+    threading.Thread(target=_session_alert_worker, args=(msg,), daemon=True).start()
+
+
+def _notify_session_ok():
+    global _session_lost
+    if not _session_lost:
+        return
+    _session_lost = False
+    hwnd = ctypes.windll.user32.FindWindowW(None, _SESSION_ALERT_TITLE)
+    if hwnd:
+        ctypes.windll.user32.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
+    try:
+        ctypes.windll.user32.MessageBoxTimeoutW(
+            0, "AS400 session reconnected — กำลัง continue...",
+            "IQC RPA — Reconnected", 0x40040, 0, 3000)
+    except Exception:
+        pass
+
+
+_connect_fail_logged = False   # throttle: log the rc dump once per down-streak
+
+
+def connect_session() -> bool:
+    """Return True if EHLLAPI short session can be reached. Logs once per state change."""
+    global SS, _last_sid, _connect_fail_logged
+    if SS is None:
+        try:
+            SS = ehllapi.Session(dll_dir=DLL_DIR)
+            log.info("EHLLAPI dll: %s", SS.dll_path)
+        except ehllapi.EHLLAPIError as e:
+            log.error("EHLLAPI init failed: %s", e)
+            return False
+    try:
+        sid = SS.connect_any(prefer=EHLLAPI_SESSION)
+        if sid != _last_sid:
+            log.info("EHLLAPI session '%s' connected (%dx%d)", sid, SS.rows, SS.cols)
+            _last_sid = sid
+            _connect_fail_logged = False
+        return True
+    except ehllapi.EHLLAPIError as e:
+        if _last_sid is not None:
+            log.warning("EHLLAPI session lost: %s", e)
+            _last_sid = None
+            _connect_fail_logged = False
+        if not _connect_fail_logged:
+            log.warning("EHLLAPI connect failed — %s", e)
+            log.warning("ตรวจ: (1) pcsws.exe รันอยู่จริง  (2) .ws ตั้ง Short Name = A/B/.../H  "
+                        "(3) ไม่มีโปรเซสอื่นถือ session อยู่")
+            _connect_fail_logged = True
+        return False
+
+
+def launch_terminal():
+    """Open PC5250 if no EHLLAPI session is reachable yet — no-op when already connected."""
+    if connect_session():
+        return
+    if not os.path.exists(PCOMM_EXE):
+        log.error("ไม่พบ PCOMM_EXE=%s — เปิด PC5250 เองก่อนรัน", PCOMM_EXE)
+        return
+    # .exe → Popen (รองรับ PCOMM_WS ตามหลังเพื่อหลีกเลี่ยง file-assoc ที่อาจเสีย)
+    # .lnk/.ws/.hod → os.startfile ให้ Windows จัดการ
+    if PCOMM_EXE.lower().endswith(".exe"):
+        cmd = [PCOMM_EXE]
+        if PCOMM_WS:
+            cmd.append(PCOMM_WS)   # ส่งเป็น element แยก — path มีช่องว่างได้
+        cmd += PCOMM_ARGS
+        log.info("เปิด PC5250: %s", cmd)
+        subprocess.Popen(cmd)
+    else:
+        log.info("เปิด PC5250: %s", PCOMM_EXE)
+        os.startfile(PCOMM_EXE)
+    for _ in range(PCOMM_START_WAIT * 2):
+        time.sleep(0.5)
+        if connect_session():
+            log.info("PC5250 พร้อม — session '%s'", SS.psid)
             return
-        _call_fn(DISCONNECT_PS, s.encode(), 1)
-    raise RuntimeError("cannot connect to any EHLLAPI session — open IBM PCOMM first")
+    log.warning("รอ PC5250 %ds แต่ EHLLAPI session ยังไม่พร้อม", PCOMM_START_WAIT)
 
 
-def _c(func, data=b"", length=None):
-    """Low-level call with lazy init."""
-    if _call_fn is None:
-        init_ehllapi()
-    return _call_fn(func, data, length)
-
+# ── Thin wrappers over SS for the IQC screen handlers ────────────────────────
 
 def read_screen() -> str:
-    rows, cols = _screen_dims
-    size = rows * cols
-    raw, _, rc = _c(COPY_PS, b"\x00" * size, size)
-    if rc not in (0, 1):
-        log.warning("COPY_PS rc=%d", rc)
-    return raw.decode("latin-1", "replace")
+    return SS.read()
 
 
-def send_key(text: str, _retries: int = 3) -> int:
-    """Send text + AID mnemonics. Auto-recovers from rc=4/5 (busy/input-inhibit)."""
-    enc = text.encode("latin-1", "replace")
-    _, _, rc = _c(SEND_KEY, enc, len(enc))
-    if rc == 0:
+def send_key(text: str) -> int:
+    try:
+        SS.send(text)
         return 0
-    if rc in (4, 5) and _retries > 0:
-        _c(SEND_KEY, RESET_KEY.encode(), len(RESET_KEY))   # clear inhibit
-        time.sleep(0.3)
-        _c(WAIT_PS, b"", 0)
-        time.sleep(0.3)
-        return send_key(text, _retries - 1)
-    log.warning("SEND_KEY %r rc=%d", text, rc)
-    return rc
-
-
-def query_cursor() -> tuple[int, int]:
-    """Return (row, col) 1-based of current host cursor via func 7 (works on this DLL)."""
-    _, pos, _ = _c(QUERY_CURSOR, b"", 0)
-    _, cols = _screen_dims
-    p = pos or 1
-    return (p - 1) // cols + 1, (p - 1) % cols + 1
-
-
-def field_stops(max_fields: int = 120) -> list[tuple[int, int]]:
-    """[(row,col)] of every input field on the current screen via Home+Tab enumeration.
-    Cached per screen — cleared on press_enter() when screen transitions."""
-    global _stops_cache
-    if _stops_cache is not None:
-        return _stops_cache
-    send_key(HOME_KEY)
-    first = query_cursor()
-    stops = [first]
-    for _ in range(max_fields):
-        send_key("@T")
-        cur = query_cursor()
-        if cur == first:
-            break
-        stops.append(cur)
-    _stops_cache = stops
-    log.debug("field_stops: %d fields — %s", len(stops), stops)
-    return stops
-
-
-def goto_field(row: int, col: int) -> tuple[int, int]:
-    """Navigate to the input field nearest (row, col) using Home+Tab.
-    Returns actual (row, col) landed — may differ if no field exists at exact target."""
-    stops = field_stops()
-    same_row = [s for s in stops if s[0] == row] or stops
-    target = min(same_row, key=lambda s: (abs(s[0] - row), abs(s[1] - col)))
-    idx = stops.index(target)
-    send_key(HOME_KEY)
-    for _ in range(idx):
-        send_key("@T")
-    return query_cursor()
+    except ehllapi.EHLLAPIError as e:
+        log.warning("SEND_KEY %r failed: %s", text, e)
+        return 5
 
 
 def type_at(row: int, col: int, value: str):
-    """Navigate to field at (row, col) via Home+Tab, erase existing value, type new value."""
-    landed = goto_field(row, col)
+    """Navigate to field at (row, col) via Home+Tab (Session.goto), erase EOF, type value."""
+    landed = SS.goto(row, col)
     log.debug("[TYPE_AT] target=(%d,%d) landed=(%d,%d) value=%r", row, col, *landed, value)
-    send_key(ERASE_EOF)
+    SS.send(ERASE_EOF)
     time.sleep(0.05)
-    send_key(str(value))
+    SS.send(str(value))
     time.sleep(0.1)
 
 
 def press_enter(wait: float = 1.0):
-    global _stops_cache
-    _stops_cache = None   # screen changes after Enter — next type_at re-enumerates fields
-    send_key(ENTER_KEY)
+    SS.enter()
     time.sleep(wait)
 
 
-def find_row_with(ps: str, keyword: str):
-    """Return 1-based row containing keyword, or None."""
-    _, cols = _screen_dims
-    pos = ps.upper().find(keyword.upper())
-    return (pos // cols + 1) if pos >= 0 else None
-
-
 def wait_screen(keyword: str, timeout: int = 15, label: str = "") -> str:
-    """Poll until keyword appears in PS. Returns PS text."""
-    for _ in range(timeout * 2):
-        ps = read_screen()
-        if keyword.upper() in ps.upper():
-            return ps
-        time.sleep(0.5)
-    ps = read_screen()
-    raise TimeoutError(f"timeout waiting for {label or keyword!r}")
+    if not SS.wait_for(keyword, timeout=timeout):
+        raise TimeoutError(f"timeout waiting for {label or keyword!r}")
+    return SS.read()
 
 
 # ── DB ────────────────────────────────────────────────────────────────────────
@@ -500,76 +487,106 @@ def send_confirm_request(record: dict, screen_text: str):
         log.warning("confirm request failed: %s — continuing with DB poll", e)
 
 
-# ── Login screens (same PBASMT flow as original) ────────────────────────────
+# ── Login screens (screen-ID based, ported from rpa-receive) ────────────────
 
 def ensure_signed_in():
     if SKIP_LOGIN:
         log.info("SKIP_LOGIN=true — assuming already at DEQ05161")
         return
-    ps = read_screen()
-    if "Sign On" in ps or "SIGN ON" in ps.upper():
-        _do_signon()
-    ps = read_screen()
-    if "USER ID" in ps.upper():
-        _do_pbasmt_login()
-    if AS400_MENU_OPTION:
-        _navigate_menu()
-    ps = read_screen()
-    if "PASSWORD CHECK" in ps.upper():
-        _do_password_check()
+    screen_signon()
+    _dismiss_program_messages()
+    screen_pbasmt_login()
+    navigate_menu()
+    screen_password_check()
 
 
-def _do_signon():
-    if not AS400_USER or not AS400_PASS:
-        log.warning("AS400_USER/PASS not set — skipping signon")
+def _dismiss_program_messages():
+    if SS.wait_for("Display Program Messages", timeout=2.0):
+        SS.enter()
+        log.info("→ dismissed 'Display Program Messages'")
+        SS.wait()
+
+
+def screen_signon():
+    if not SS.wait_for("Sign On", timeout=WAIT_TIMEOUT):
+        log.info("→ Sign On: ไม่พบหน้า Sign On — ข้าม")
         return
-    log.info("[SIGNON] logging in as %s", AS400_USER)
-    send_key(AS400_USER + "@T" + AS400_PASS + ENTER_KEY)
-    time.sleep(1.5)
-    press_enter(0.5)
-
-
-def _do_pbasmt_login():
-    if not PBASMT_USER or not PBASMT_PASS:
-        log.warning("PBASMT_USER/PASS not set — skipping app login")
+    if not (AS400_USER and AS400_PASS):
+        log.warning("→ Sign On: ไม่มี AS400_USER/PASS ใน .env — ข้าม")
         return
-    log.info("[PBASMT] app login as %s", PBASMT_USER)
-    send_key(PBASMT_USER + "@T" + PBASMT_PASS + ENTER_KEY)
-    time.sleep(1.5)
-    press_enter(0.5)
+    log.info("→ Sign On: %s", AS400_USER)
+    SS.send(AS400_USER); SS.tab(); SS.send(AS400_PASS); SS.enter()
+    SS.wait()
 
 
-def _navigate_menu():
-    for step in AS400_MENU_OPTION.split("-"):
-        log.info("[MENU] %s", step)
-        send_key(step + ENTER_KEY)
+def screen_pbasmt_login():
+    if not SS.contains("XDP05301"):
+        return
+    if not (PBASMT_USER and PBASMT_PASS):
+        log.warning("→ PBASMT: ไม่มี PBASMT_USER/PASS ใน .env — ข้าม")
+        return
+    for _ in range(20):          # รอ transition-inhibit ให้ host ปลดเอง
+        if SS.wait() == 0:
+            break
         time.sleep(0.5)
-    time.sleep(1.0)
+    log.info("→ PBASMT: %s", PBASMT_USER)
+    SS.send(f"{PBASMT_USER}@T{PBASMT_PASS}@E")
+    SS.wait()
+    SS.enter()
+    if not SS.wait_for("TPBAS00W1", timeout=WAIT_TIMEOUT):
+        log.warning("→ PBASMT: หน้า TPBAS00W1 ไม่ปรากฏใน %.0fs", WAIT_TIMEOUT)
 
 
-def _do_password_check():
-    if not PBASMT_CHECK_PASS:
-        log.warning("PBASMT_CHECK_PASS not set — skipping password check screen")
+def navigate_menu():
+    if not AS400_MENU_OPTION:
         return
-    log.info("[PWCHECK] entering password")
-    val = PBASMT_CHECK_PASS
+    if not SS.contains("TPBAS00W1"):
+        log.warning("→ Menu: ไม่พบ TPBAS00W1 บนหน้าจอ — ข้าม")
+        return
+    for step in filter(None, AS400_MENU_OPTION.split("-")):
+        prev = SS.read()
+        log.info("→ Menu: %s", step)
+        SS.send(step); SS.enter()
+        deadline = time.time() + WAIT_TIMEOUT
+        while time.time() < deadline:
+            SS.wait()
+            scr = SS.read()
+            if "DISPLAY PROGRAM MESSAGES" in scr.upper():
+                log.info("→ Menu: dismiss system message")
+                SS.enter()
+                prev = ""
+                continue
+            if scr != prev:
+                break
+            time.sleep(0.2)
+
+
+def screen_password_check():
+    if not SS.contains("XDP05001"):
+        return
+    if not PBASMT_CHECK_PASS:
+        log.warning("→ PASSWORD CHECK: ไม่มี PBASMT_CHECK_PASS — ข้าม")
+        return
+    log.info("→ PASSWORD CHECK: section=%s", PBASMT_SECTION_CODE)
+    SS.send(PBASMT_CHECK_PASS); SS.tab()
     if PBASMT_SECTION_CODE:
-        val += "@T" + PBASMT_SECTION_CODE
-    send_key(val + ENTER_KEY)
-    time.sleep(1.5)
+        SS.send(ERASE_EOF)
+        SS.send(PBASMT_SECTION_CODE)
+    SS.enter()
+    SS.wait()
 
 
 # ── IQC Screen handlers ──────────────────────────────────────────────────────
 
 def screen_deq05161_input_invoice(invoice_no: str):
     """DEQ05161 — type INVOICE_NO at the INVOICE NO. field → Enter."""
-    wait_screen("MATERIAL FOR IQC", label="DEQ05161")
+    wait_screen("MATERIAL FOR IQC", timeout=int(WAIT_TIMEOUT), label="DEQ05161")
     log.info("[DEQ05161] invoice=%s", invoice_no)
     type_at(INV_FIELD_ROW, INV_FIELD_COL, invoice_no)
     press_enter(1.0)
 
     # Dismiss "TIME STARTING AT" timestamp popup if it appears
-    ps = read_screen()
+    ps = SS.read()
     if "TIME STARTING AT" in ps.upper():
         log.info("[DEQ05161] dismissing TIME STARTING AT popup")
         press_enter(1.0)
@@ -579,9 +596,9 @@ def screen_deq05162_select_item(item_no: str, invoice_no: str):
     """DEQ05162 (SELECT TO ENTRY list) — find row with both ITEM_NO and INVOICE_NO, type X → Enter.
     Same ITEM_NO can appear on multiple rows (different invoices) so both must match.
     """
-    ps = wait_screen("SELECT TO ENTRY", label="DEQ05162")
-    _, cols = _screen_dims
-    rows_text = [ps[i * cols:(i + 1) * cols] for i in range(_screen_dims[0])]
+    ps = wait_screen("SELECT TO ENTRY", timeout=int(WAIT_TIMEOUT), label="DEQ05162")
+    cols = SS.cols
+    rows_text = [ps[i * cols:(i + 1) * cols] for i in range(SS.rows)]
 
     # Find rows containing item_no, then pick the one that also has invoice_no
     inv_suffix = invoice_no.upper().split("-")[-1]  # match trailing part e.g. "0397" from "NMB-0397"
@@ -607,7 +624,7 @@ def screen_deq05162_select_item(item_no: str, invoice_no: str):
 
 def screen_deq05171_verify(record: dict):
     """DEQ05171 — verify screen, press Enter to proceed to DEQ05172."""
-    ps = wait_screen("INSP.DATE", label="DEQ05171")
+    ps = wait_screen("INSP.DATE", timeout=int(WAIT_TIMEOUT), label="DEQ05171")
     item = record["ITEM_NO"]
     if item and item.upper() not in ps.upper():
         log.warning("[DEQ05171] ITEM_NO %s not visible — proceeding anyway", item)
@@ -619,7 +636,7 @@ def screen_deq05172_enter_result(record: dict):
     """DEQ05172 — fill all inspection result fields from iqc_result payload.
     CONFIRM_MODE: send modal to web site, poll DB for operator decision, then Enter.
     """
-    wait_screen("VISUAL RESULT", label="DEQ05172")
+    wait_screen("VISUAL RESULT", timeout=int(WAIT_TIMEOUT), label="DEQ05172")
     log.info("[DEQ05172] invoice=%s item=%s visual=%s dim=%s",
              record["INVOICE_NO"], record["ITEM_NO"], record["VISUAL_RESULT"], record["DIM_RESULT"])
 
@@ -663,7 +680,7 @@ def screen_deq05172_enter_result(record: dict):
         return
 
     # Read filled screen, notify web site, wait for operator
-    screen_text = read_screen()
+    screen_text = SS.read()
     mark_awaiting_confirm(record["id"], screen_text)   # DB first — web polls after
     send_confirm_request(record, screen_text)
 
@@ -676,12 +693,12 @@ def screen_deq05172_enter_result(record: dict):
             log.info("[DEQ05172] operator confirmed → Enter (CHECK)")
             return
         if status == "REJECTED":
-            send_key(F1_KEY)   # CMD1 - BACK
+            SS.send(F1_KEY)   # CMD1 - BACK
             time.sleep(1.0)
             raise ValueError("operator rejected — record stays FAILED")
         time.sleep(3)
 
-    send_key(F1_KEY)
+    SS.send(F1_KEY)
     time.sleep(1.0)
     raise TimeoutError(f"confirm timeout after {CONFIRM_TIMEOUT_SEC}s — no operator response")
 
@@ -749,18 +766,36 @@ def main():
     if "--purge" in sys.argv:
         purge_iqc_data()
         return
-    init_ehllapi()
+
     ensure_table()
-    ensure_signed_in()
-    log.info("polling every %ds — Ctrl+C to stop", POLL_INTERVAL)
+    log.info("=" * 56)
+    log.info("IQC RPA (EHLLAPI) starting")
+    log.info("  DB      : %s / %s  user=%s", DB_SERVER, DB_NAME, DB_USER)
+    log.info("  Session : %s   Poll: %ds   SKIP_LOGIN: %s",
+             EHLLAPI_SESSION, POLL_INTERVAL, SKIP_LOGIN)
+    log.info("=" * 56)
+
+    # Open PC5250 terminal (no-op if session already reachable)
+    launch_terminal()
+
+    signed_in = False
     while True:
         try:
-            poll()
+            if not connect_session():
+                _notify_session_lost()
+                signed_in = False
+            else:
+                _notify_session_ok()
+                if not signed_in:
+                    ensure_signed_in()
+                    signed_in = True
+                poll()
         except KeyboardInterrupt:
             log.info("stopped")
             break
         except Exception as e:
-            log.error("poll error: %s", e)
+            log.error("poll error: %s", e, exc_info=True)
+            signed_in = False
         time.sleep(POLL_INTERVAL)
 
 
