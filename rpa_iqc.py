@@ -38,6 +38,21 @@ import ehllapi
 _base = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 load_dotenv(os.path.join(_base, ".env"), override=True)
 
+
+def _read_version() -> str:
+    # Bundled VERSION file sits next to the EXE (frozen) or the .py (dev)
+    for root in (_base, os.path.dirname(os.path.abspath(__file__))):
+        p = os.path.join(root, "VERSION")
+        if os.path.isfile(p):
+            try:
+                return open(p, encoding="utf-8").read().strip() or "0.0.0"
+            except Exception:
+                pass
+    return "0.0.0"
+
+
+__version__ = _read_version()
+
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("rpa-iqc")
 
@@ -247,10 +262,40 @@ def wait_screen(keyword: str, timeout: int = 15, label: str = "") -> str:
 
 
 # ── DB ────────────────────────────────────────────────────────────────────────
+def _pick_sql_driver() -> str:
+    """Pick an installed MSSQL ODBC driver. Prefer newer; fall back to legacy SQL Server."""
+    preferred = (
+        "ODBC Driver 17 for SQL Server",
+        "ODBC Driver 18 for SQL Server",
+        "ODBC Driver 13.1 for SQL Server",
+        "ODBC Driver 13 for SQL Server",
+        "ODBC Driver 11 for SQL Server",
+        "SQL Server Native Client 11.0",
+        "SQL Server",
+    )
+    installed = {d.strip() for d in pyodbc.drivers()}
+    override = os.environ.get("MSSQL_ODBC_DRIVER", "").strip()
+    if override and override in installed:
+        return override
+    for d in preferred:
+        if d in installed:
+            return d
+    raise RuntimeError(
+        "No MSSQL ODBC driver found on this PC. Installed drivers: "
+        + ", ".join(sorted(installed))
+    )
+
+
+_SQL_DRIVER = _pick_sql_driver()
+log.info("MSSQL ODBC driver: %s", _SQL_DRIVER)
+
+# Driver 18 defaults Encrypt=yes and rejects self-signed certs — allow opt-out.
+_EXTRA = ";Encrypt=no;TrustServerCertificate=yes" if "18" in _SQL_DRIVER else ""
+
 _CONN_STR = (
-    "DRIVER={ODBC Driver 17 for SQL Server};"
+    f"DRIVER={{{_SQL_DRIVER}}};"
     f"SERVER={DB_SERVER};DATABASE={DB_NAME};"
-    f"UID={DB_USER};PWD={DB_PASSWORD}"
+    f"UID={DB_USER};PWD={DB_PASSWORD}{_EXTRA}"
 )
 
 
@@ -259,9 +304,9 @@ def _db():
 
 
 _WH_CONN_STR = (
-    "DRIVER={ODBC Driver 17 for SQL Server};"
+    f"DRIVER={{{_SQL_DRIVER}}};"
     f"SERVER={DB_SERVER};DATABASE={WH_DB_NAME};"
-    f"UID={DB_USER};PWD={DB_PASSWORD}"
+    f"UID={DB_USER};PWD={DB_PASSWORD}{_EXTRA}"
 )
 
 
@@ -769,7 +814,7 @@ def main():
 
     ensure_table()
     log.info("=" * 56)
-    log.info("IQC RPA (EHLLAPI) starting")
+    log.info("IQC RPA (EHLLAPI) starting  v%s", __version__)
     log.info("  DB      : %s / %s  user=%s", DB_SERVER, DB_NAME, DB_USER)
     log.info("  Session : %s   Poll: %ds   SKIP_LOGIN: %s",
              EHLLAPI_SESSION, POLL_INTERVAL, SKIP_LOGIN)
