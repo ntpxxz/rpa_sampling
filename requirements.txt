@@ -1,4 +1,2 @@
 pyodbc
 python-dotenv
-pystray
-Pillow

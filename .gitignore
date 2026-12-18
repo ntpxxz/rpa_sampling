@@ -4,5 +4,6 @@ __pycache__/
 dist/
 build/
 py32/
+.tools/
 *.zip
 *.log

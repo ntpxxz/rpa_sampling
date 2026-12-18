@@ -16,8 +16,10 @@ C:\Python311-32\python.exe rpa_iqc.py --reset-schema   :: drop + recreate iqc_re
 C:\Python311-32\python.exe rpa_iqc.py --purge          :: delete all iqc_result rows
 
 :: build versioned EXE (reads VERSION file)
-C:\Python311-32\python.exe -m PyInstaller --noconfirm --clean rpa_iqc.spec
+C:\Python311-32\python.exe -m PyInstaller --noconfirm --clean ^
+    --upx-dir=.tools/upx-4.2.4-win32 rpa_iqc.spec
 ::  → dist\rpa_iqc_<VERSION>.exe  (windowed, no console; tray icon)
+::  Drop --upx-dir if UPX is not installed — the build still works, just larger.
 ```
 
 `run.bat` pins the interpreter to `C:\Python311-32\python.exe`. Requires a matching
@@ -173,6 +175,20 @@ Same `ehlapi32.dll` from IBM i Access as `rpa-receive` — same quirks apply:
 All field `_ROW` / `_COL` constants are env-overridable. First run on a new PC
 should dump the presentation space (temporarily `log.info(SS.read())`) and verify
 each value — AS400 panels can shift ±1 column between emulator fonts/sizes.
+
+## Operator login dialog
+
+On startup (unless `SKIP_LOGIN=true` or `--no-login`), `prompt_login()` pops a
+tkinter dialog with **User + Password** (one field) and writes the password into
+BOTH `PBASMT_PASS` (XDP05301 login) and `PBASMT_CHECK_PASS` (XDP05001 password-
+check) — same credential in practice. Values go to module globals *and*
+`os.environ`. Rationale: multiple operators share one PC and each run may be a
+different person, so we **never persist these back to `.env`** — a clean restart
+reprompts.
+
+`AS400_USER` / `AS400_PASS` / `PBASMT_SECTION_CODE` stay in `.env` (shared PC
+credentials, section is a per-PC/per-line setting). The dialog runs on the main
+thread *before* `launch_terminal()`; cancel exits with no sign-in attempt.
 
 ## Tray icon + status window
 
