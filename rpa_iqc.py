@@ -58,8 +58,44 @@ def _read_version() -> str:
 
 __version__ = _read_version()
 
-logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(message)s")
+LOG_PATH = os.path.join(_base, "run.log")
+_root = logging.getLogger()
+_root.setLevel(logging.DEBUG)
+_fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+# stream to console (dev) + file (background / tray mode)
+_sh = logging.StreamHandler()
+_sh.setFormatter(_fmt)
+_root.addHandler(_sh)
+try:
+    _fh = logging.FileHandler(LOG_PATH, mode="a", encoding="utf-8")
+    _fh.setFormatter(_fmt)
+    _root.addHandler(_fh)
+except Exception:
+    pass
 log = logging.getLogger("rpa-iqc")
+
+# Friendly status pump — fed by status() below; wired to TrayApp.push in main()
+_STATUS_SINK = None   # type: ignore[assignment]
+_NOTIFY_SINK = None   # type: ignore[assignment]
+
+
+def status(msg: str, level: int = logging.INFO):
+    """Log a friendly, human-readable line and mirror it to the tray status window."""
+    log.log(level, msg)
+    if _STATUS_SINK is not None:
+        try:
+            _STATUS_SINK(msg)
+        except Exception:
+            pass
+
+
+def notify(msg: str, title: str | None = None):
+    """Pop a Windows tray-balloon notification (non-blocking). No-op in --no-tray mode."""
+    if _NOTIFY_SINK is not None:
+        try:
+            _NOTIFY_SINK(msg, title)
+        except Exception:
+            pass
 
 # ── Config ────────────────────────────────────────────────────────────────────
 DB_SERVER      = os.getenv("DB_SERVER",     "localhost")
@@ -140,6 +176,11 @@ _last_sid: str | None = None
 _session_lost = False
 _SESSION_ALERT_TITLE = "IQC RPA — Session Lost"
 
+# Tray wiring — set by main(). stop_event ends the polling loop; pause_event
+# makes the loop skip work without exiting (menu → Pause/Resume).
+STOP_EVENT = threading.Event()
+PAUSE_EVENT = threading.Event()
+
 
 def _session_alert_worker(msg: str):
     ctypes.windll.user32.MessageBoxW(0, msg, _SESSION_ALERT_TITLE, 0x40010)  # MB_OK|MB_ICONERROR|MB_TOPMOST
@@ -150,6 +191,7 @@ def _notify_session_lost(reason: str = ""):
     if _session_lost:
         return
     _session_lost = True
+    status("⚠ AS400 session lost — waiting for reconnect…", level=logging.WARNING)
     msg = (f"AS400 session disconnected หรือยังไม่ได้เปิด\n{reason}\n\n"
            "โปรแกรมกำลังรอ reconnect อัตโนมัติ...")
     threading.Thread(target=_session_alert_worker, args=(msg,), daemon=True).start()
@@ -160,6 +202,7 @@ def _notify_session_ok():
     if not _session_lost:
         return
     _session_lost = False
+    status("✓ AS400 session reconnected")
     hwnd = ctypes.windll.user32.FindWindowW(None, _SESSION_ALERT_TITLE)
     if hwnd:
         ctypes.windll.user32.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
@@ -739,34 +782,51 @@ def input_to_as400(record: dict):
 
 def process_record(record: dict):
     mark_processing(record["id"])
+    inv, item = record["INVOICE_NO"], record["ITEM_NO"]
+    status(f"→ Processing {inv} / {item}")
     try:
         input_to_as400(record)
-        complete_iqc_result(record["INVOICE_NO"], record["ITEM_NO"], judgment=record["JUDGMENT"])
-        mark_done(record["id"], "IQC_COMPLETE", invoice_no=record["INVOICE_NO"])
-        update_warehouse_inbound(record["INVOICE_NO"], record["ITEM_NO"])
-        log.info("IQC_COMPLETE: %s / %s", record["INVOICE_NO"], record["ITEM_NO"])
+        complete_iqc_result(inv, item, judgment=record["JUDGMENT"])
+        mark_done(record["id"], "IQC_COMPLETE", invoice_no=inv)
+        update_warehouse_inbound(inv, item)
+        status(f"✓ Complete: {inv} / {item}")
     except Exception as e:
-        log.error("ERROR: %s / %s — %s", record["INVOICE_NO"], record["ITEM_NO"], e)
-        complete_iqc_result(record["INVOICE_NO"], record["ITEM_NO"], error=str(e))
+        log.error("ERROR: %s / %s — %s", inv, item, e)
+        complete_iqc_result(inv, item, error=str(e))
         mark_done(record["id"], "FAILED")
+        status(f"✗ Failed: {inv} / {item} — {e}", level=logging.ERROR)
         ctypes.windll.user32.MessageBoxW(
             0,
-            f"INVOICE: {record['INVOICE_NO']}  ITEM: {record['ITEM_NO']}\n\n{e}\n\nRecord marked FAILED.",
+            f"INVOICE: {inv}  ITEM: {item}\n\n{e}\n\nRecord marked FAILED.",
             "IQC RPA — Error",
             0x10,
         )
 
 
+# Throttle "no pending" chatter — only announce it once per idle streak.
+_was_idle = False
+
+
 def poll():
+    global _was_idle
     pending = fetch_pending()
     if not pending:
         with _db() as conn:
             n_task   = conn.execute("SELECT COUNT(*) FROM task WHERE iqcStatus='IQC_WAITING'").fetchone()[0]
             n_result = conn.execute("SELECT COUNT(*) FROM iqc_result WHERE status='WAITING_RPA'").fetchone()[0]
-        log.debug("no pending records — IQC_WAITING tasks=%d  WAITING_RPA iqc_result=%d", n_task, n_result)
+        if not _was_idle:
+            msg = f"No pending task  (waiting={n_task}, queued={n_result})"
+            status(f"… {msg}")
+            notify(msg, "IQC RPA — No Task")
+            _was_idle = True
+        else:
+            log.debug("no pending records — IQC_WAITING tasks=%d  WAITING_RPA iqc_result=%d", n_task, n_result)
         return
-    log.info("%d pending", len(pending))
+    _was_idle = False
+    status(f"{len(pending)} pending")
     for record in pending:
+        if STOP_EVENT.is_set():
+            break
         process_record(record)
 
 
@@ -778,7 +838,40 @@ def purge_iqc_data():
     log.info("purge complete — iqc_result cleared")
 
 
+def run_polling():
+    """Background polling loop — ends when STOP_EVENT is set."""
+    launch_terminal()
+    signed_in = False
+    while not STOP_EVENT.is_set():
+        try:
+            if PAUSE_EVENT.is_set():
+                time.sleep(1)
+                continue
+            if not connect_session():
+                _notify_session_lost()
+                signed_in = False
+            else:
+                _notify_session_ok()
+                if not signed_in:
+                    ensure_signed_in()
+                    signed_in = True
+                    status("✓ Signed in — ready at DEQ05161")
+                poll()
+        except Exception as e:
+            log.error("poll error: %s", e, exc_info=True)
+            status(f"✗ poll error: {e}", level=logging.ERROR)
+            signed_in = False
+        # sleep in short slices so Stop reacts quickly
+        for _ in range(max(1, POLL_INTERVAL)):
+            if STOP_EVENT.is_set():
+                break
+            time.sleep(1)
+    status("polling stopped")
+
+
 def main():
+    global _STATUS_SINK, _NOTIFY_SINK
+
     if "--reset-schema" in sys.argv:
         reset_schema()
         return
@@ -795,28 +888,48 @@ def main():
     log.info("  Confirm : DB queue (web polls AWAITING_CONFIRM) timeout=%ds", CONFIRM_TIMEOUT_SEC)
     log.info("=" * 56)
 
-    # Open PC5250 terminal (no-op if session already reachable)
-    launch_terminal()
-
-    signed_in = False
-    while True:
+    # --no-tray or TRAY=0 → old-style blocking foreground loop (Ctrl-C to stop)
+    no_tray = "--no-tray" in sys.argv or os.getenv("TRAY", "1") == "0"
+    if no_tray:
         try:
-            if not connect_session():
-                _notify_session_lost()
-                signed_in = False
-            else:
-                _notify_session_ok()
-                if not signed_in:
-                    ensure_signed_in()
-                    signed_in = True
-                poll()
+            run_polling()
         except KeyboardInterrupt:
+            STOP_EVENT.set()
             log.info("stopped")
-            break
-        except Exception as e:
-            log.error("poll error: %s", e, exc_info=True)
-            signed_in = False
-        time.sleep(POLL_INTERVAL)
+        return
+
+    # Tray mode: polling runs in a background thread, the tray owns main thread.
+    try:
+        from tray import TrayApp
+    except Exception as e:
+        log.warning("tray unavailable (%s) — falling back to --no-tray mode", e)
+        try:
+            run_polling()
+        except KeyboardInterrupt:
+            STOP_EVENT.set()
+        return
+
+    icon_path = os.path.join(_base, "iqc.ico")
+    tray = TrayApp(
+        title=f"IQC RPA v{__version__}",
+        icon_path=icon_path,
+        log_path=LOG_PATH,
+        stop_event=STOP_EVENT,
+        pause_event=PAUSE_EVENT,
+    )
+    _STATUS_SINK = tray.push   # route status() lines into the window
+    _NOTIFY_SINK = tray.notify  # route notify() calls into balloon tooltips
+    status(f"IQC RPA v{__version__} started — poll={POLL_INTERVAL}s")
+
+    worker = threading.Thread(target=run_polling, name="rpa-poll", daemon=True)
+    worker.start()
+
+    try:
+        tray.run()  # blocks until menu → Stop
+    finally:
+        STOP_EVENT.set()
+        worker.join(timeout=5)
+        log.info("exit")
 
 
 if __name__ == "__main__":
