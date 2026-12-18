@@ -9,14 +9,19 @@ Flow per record:
   1. DEQ05161  — type INVOICE_NO at INVOICE NO field → Enter
   2. DEQ05162  — find row with ITEM_NO → type X → Enter  (SELECT TO ENTRY list)
   3. DEQ05171  — verify, Enter
-  4. DEQ05172  — type VISUAL_RESULT, DIM_RESULT → Enter (CHECK)
+  4. DEQ05172  — fill every result field, flip task.iqcStatus → AWAITING_CONFIRM
+                  with the AS400 screen text saved to task.screenText, then poll the
+                  DB until the web app writes CONFIRMED (Enter) or REJECTED (F1 back).
+
+Confirmation is DB-only — RPA and the IQC web app live on different networks, so they
+never HTTP each other. This mirrors ../AS400-newgen/rpa-receive's DTN07122 handshake.
 
 AS400 open/access layer mirrors ../AS400-newgen/rpa-receive:
   - uses ehllapi.Session (connect_any over A–H)
   - launch_terminal() opens PC5250 from PCOMM_EXE (.lnk or .exe) if session not ready
   - main loop retries connect_session() each poll cycle; Windows popup on session loss
 """
-import os, sys, struct, ctypes, time, logging, json, threading, subprocess, pyodbc, urllib.request, base64
+import os, sys, struct, ctypes, time, logging, threading, subprocess, pyodbc
 from dotenv import load_dotenv
 
 # Fail fast if Python is not 32-bit — ehlapi32.dll is 32-bit and will never load otherwise.
@@ -82,8 +87,9 @@ PCOMM_ARGS       = os.getenv("PCOMM_ARGS", "").split()
 PCOMM_START_WAIT = int(os.getenv("PCOMM_START_WAIT", "15"))
 WAIT_TIMEOUT     = float(os.getenv("WAIT_TIMEOUT", "15"))
 
-CONFIRM_MODE        = os.getenv("CONFIRM_MODE", "false").lower() == "true"
-CONFIRM_HOST        = os.getenv("CONFIRM_HOST", "")          # e.g. "192.168.1.10:3070"
+# Operator must confirm every DEQ05172 submit via DB (mirrors rpa-receive's DTN07122 flow).
+# RPA and web app live on different networks, so they never HTTP each other — the web app
+# polls task.iqcStatus='AWAITING_CONFIRM' and writes CONFIRMED/REJECTED back.
 CONFIRM_TIMEOUT_SEC = int(os.getenv("CONFIRM_TIMEOUT_SEC", "120"))
 
 # ponytail: calibrate all _ROW/_COL constants against the real terminal by calling
@@ -385,6 +391,13 @@ def ensure_table():
             "WHERE object_id=OBJECT_ID('task') AND name='status') "
             "ALTER TABLE task ADD status NVARCHAR(10) NULL"
         )
+        # Task.screenText — AS400 screen snapshot saved when status flips to AWAITING_CONFIRM,
+        # so the web app can show the operator exactly what will be submitted.
+        conn.execute(
+            "IF NOT EXISTS (SELECT 1 FROM sys.columns "
+            "WHERE object_id=OBJECT_ID('task') AND name='screenText') "
+            "ALTER TABLE task ADD screenText NVARCHAR(MAX) NULL"
+        )
         conn.commit()
     log.info("DB tables ready (IQC_DB)")
 
@@ -479,10 +492,12 @@ def mark_done(row_id: str, status: str, invoice_no: str = None):
 
 
 def mark_awaiting_confirm(row_id: int, screen_text: str):
+    """Flip queue to AWAITING_CONFIRM and stash the AS400 screen text — the web app
+    polls task.iqcStatus and renders screenText so the operator can confirm before submit."""
     with _db() as conn:
         conn.execute(
-            "UPDATE task SET iqcStatus='AWAITING_CONFIRM', updatedAt=GETUTCDATE() WHERE id=?",
-            row_id
+            "UPDATE task SET iqcStatus='AWAITING_CONFIRM', screenText=?, updatedAt=GETUTCDATE() WHERE id=?",
+            screen_text, row_id
         )
         conn.commit()
     log.info("AWAITING_CONFIRM id=%d", row_id)
@@ -492,44 +507,6 @@ def get_queue_status(row_id: int) -> str:
     with _db() as conn:
         row = conn.execute("SELECT iqcStatus FROM task WHERE id=?", row_id).fetchone()
     return row[0] if row else "FAILED"
-
-
-def capture_screen_image() -> str:
-    """Grab a screenshot and return as base64 PNG string. Returns '' if PIL unavailable."""
-    try:
-        from PIL import ImageGrab
-        from io import BytesIO
-        img = ImageGrab.grab()
-        img.thumbnail((1280, 800))
-        buf = BytesIO()
-        img.save(buf, format='PNG', optimize=True)
-        return base64.b64encode(buf.getvalue()).decode()
-    except Exception as e:
-        log.debug("screenshot skipped: %s", e)
-        return ''
-
-
-def send_confirm_request(record: dict, screen_text: str):
-    """POST record + screen text to the IQC web site for operator confirmation modal."""
-    if not CONFIRM_HOST:
-        log.warning("CONFIRM_HOST not set — web notification skipped")
-        return
-    url = f"http://{CONFIRM_HOST}/api/iqc/confirm-request"
-    body = json.dumps({
-        "id":             record["id"],
-        "invoice_no":     record["INVOICE_NO"],
-        "item_no":        record["ITEM_NO"],
-        "visual_result":  record["VISUAL_RESULT"],
-        "dim_result":     record["DIM_RESULT"],
-        "screen_text":    screen_text,
-        "screen_capture": capture_screen_image(),
-    }).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            log.info("confirm request sent → HTTP %d", resp.status)
-    except Exception as e:
-        log.warning("confirm request failed: %s — continuing with DB poll", e)
 
 
 # ── Login screens (screen-ID based, ported from rpa-receive) ────────────────
@@ -678,8 +655,8 @@ def screen_deq05171_verify(record: dict):
 
 
 def screen_deq05172_enter_result(record: dict):
-    """DEQ05172 — fill all inspection result fields from iqc_result payload.
-    CONFIRM_MODE: send modal to web site, poll DB for operator decision, then Enter.
+    """DEQ05172 — fill all inspection result fields from iqc_result payload, then wait
+    for operator confirmation via DB (task.iqcStatus) before submitting.
     """
     wait_screen("VISUAL RESULT", timeout=int(WAIT_TIMEOUT), label="DEQ05172")
     log.info("[DEQ05172] invoice=%s item=%s visual=%s dim=%s",
@@ -720,17 +697,14 @@ def screen_deq05172_enter_result(record: dict):
     if record["REMARK"]:
         type_at(REMARK_ROW,    REMARK_COL,    record["REMARK"])
 
-    if not CONFIRM_MODE:
-        press_enter(1.5)
-        return
-
-    # Read filled screen, notify web site, wait for operator
+    # All fields are filled — stash the AS400 screen state and wait for the operator.
+    # The web app polls iqcStatus='AWAITING_CONFIRM', shows screenText + data, then
+    # writes CONFIRMED / REJECTED back; RPA never HTTPs the web app.
     screen_text = SS.read()
-    mark_awaiting_confirm(record["id"], screen_text)   # DB first — web polls after
-    send_confirm_request(record, screen_text)
+    mark_awaiting_confirm(record["id"], screen_text)
 
     deadline = time.time() + CONFIRM_TIMEOUT_SEC
-    log.info("[DEQ05172] CONFIRM_MODE — waiting for operator (timeout %ds)", CONFIRM_TIMEOUT_SEC)
+    log.info("[DEQ05172] waiting for operator confirmation via DB (timeout %ds)", CONFIRM_TIMEOUT_SEC)
     while time.time() < deadline:
         status = get_queue_status(record["id"])
         if status == "CONFIRMED":
@@ -818,6 +792,7 @@ def main():
     log.info("  DB      : %s / %s  user=%s", DB_SERVER, DB_NAME, DB_USER)
     log.info("  Session : %s   Poll: %ds   SKIP_LOGIN: %s",
              EHLLAPI_SESSION, POLL_INTERVAL, SKIP_LOGIN)
+    log.info("  Confirm : DB queue (web polls AWAITING_CONFIRM) timeout=%ds", CONFIRM_TIMEOUT_SEC)
     log.info("=" * 56)
 
     # Open PC5250 terminal (no-op if session already reachable)
